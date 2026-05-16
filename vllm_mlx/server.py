@@ -38,9 +38,11 @@ The server provides:
 """
 
 import argparse
+import asyncio
 import gc
 import logging
 import os
+import time
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -227,6 +229,11 @@ _no_thinking: bool = (
 _pin_system_prompt: bool = False  # Auto-pin system prompt prefix cache blocks
 _pinned_system_prompt_hash: str | None = None  # Hash of pinned system prompt
 
+# Idle unload monitor. When enabled via --idle-timeout, the HTTP server stays
+# alive while the chat engine is stopped after a quiet period.
+_idle_timeout_seconds: int = 0
+_idle_monitor_task: asyncio.Task | None = None
+
 
 from .runtime.cache import (  # noqa: E402
     get_cache_dir as _get_cache_dir,  # noqa: F401
@@ -241,7 +248,7 @@ from .runtime.cache import (
 
 async def lifespan(app: FastAPI):
     """FastAPI lifespan for startup/shutdown events."""
-    global _engine, _mcp_manager
+    global _engine, _mcp_manager, _idle_monitor_task
 
     # GC control: raise thresholds to reduce GC frequency with large models
     if _gc_control:
@@ -333,7 +340,22 @@ async def lifespan(app: FastAPI):
     # would otherwise hit a not-yet-warmed engine.
     get_config().ready = True
 
-    yield
+    if _engine is not None and _idle_timeout_seconds > 0:
+        _idle_monitor_task = asyncio.create_task(
+            _idle_timeout_monitor(_engine, _idle_timeout_seconds)
+        )
+        logger.info("Idle timeout enabled: %ss", _idle_timeout_seconds)
+
+    try:
+        yield
+    finally:
+        if _idle_monitor_task is not None:
+            _idle_monitor_task.cancel()
+            try:
+                await _idle_monitor_task
+            except asyncio.CancelledError:
+                pass
+            _idle_monitor_task = None
 
     # Shutdown: stop accepting "ready" before tearing things down.
     get_config().ready = False
@@ -349,6 +371,24 @@ async def lifespan(app: FastAPI):
     if _engine is not None:
         await _engine.stop()
         logger.info("Engine stopped")
+
+
+async def _idle_timeout_monitor(engine, idle_seconds: int) -> None:
+    """Periodically unload the chat engine after an idle period."""
+    while True:
+        await asyncio.sleep(30)
+        if getattr(engine, "_loaded", False):
+            request_count = getattr(engine, "_request_count_since_last_check", 0)
+            active_count = getattr(engine, "_active_request_count", 0)
+            if request_count == 0 and active_count == 0:
+                idle_time = time.time() - getattr(engine, "last_request_time", 0)
+                if idle_time >= idle_seconds:
+                    logger.info(
+                        "Idle timeout reached after %.0fs; unloading model",
+                        idle_time,
+                    )
+                    await engine.stop()
+            engine._request_count_since_last_check = 0
 
 
 app = FastAPI(
@@ -866,6 +906,12 @@ Examples:
         help="Default request timeout in seconds (default: 300)",
     )
     parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=0,
+        help="Unload the chat model after N seconds without requests (0 = disabled)",
+    )
+    parser.add_argument(
         "--rate-limit",
         type=int,
         default=0,
@@ -973,10 +1019,11 @@ Examples:
     uvicorn_log_level = configure_logging(args.log_level)
 
     # Set global configuration
-    global _api_key, _default_timeout, _rate_limiter
+    global _api_key, _default_timeout, _idle_timeout_seconds, _rate_limiter
     global _default_temperature, _default_top_p, _default_top_k
     _api_key = args.api_key
     _default_timeout = args.timeout
+    _idle_timeout_seconds = max(0, args.idle_timeout)
     if args.default_temperature is not None:
         _default_temperature = args.default_temperature
     if args.default_top_p is not None:

@@ -29,6 +29,9 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
     from ..server import load_embedding_model
 
     cfg = get_config()
+    if cfg.engine is not None and hasattr(cfg.engine, "touch"):
+        cfg.engine.touch()
+
     # Bridge: fall back to server globals if config not yet synced
     if cfg.embedding_engine is None:
         from ..server import _embedding_engine

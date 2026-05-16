@@ -428,6 +428,7 @@ def serve_command(args):
     # Configure server security settings
     server._api_key = args.api_key
     server._default_timeout = args.timeout
+    server._idle_timeout_seconds = max(0, args.idle_timeout)
     # Configure CORS
     cors_origins = args.cors_origins if args.cors_origins else ["*"]
     server.configure_cors(cors_origins)
@@ -595,6 +596,8 @@ def serve_command(args):
         features.append("auth: on")
     if args.rate_limit > 0:
         features.append(f"rate-limit: {args.rate_limit}/min")
+    if args.idle_timeout > 0:
+        features.append(f"idle-timeout: {args.idle_timeout}s")
     if args.cloud_model:
         features.append(f"cloud: {args.cloud_model}")
     if gc_control:
@@ -2973,6 +2976,12 @@ Examples:
         type=float,
         default=300.0,
         help="Default request timeout in seconds (default: 300)",
+    )
+    serve_parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=0,
+        help="Unload the chat model after N seconds without requests (0 = disabled)",
     )
     # Tool calling options
     serve_parser.add_argument(

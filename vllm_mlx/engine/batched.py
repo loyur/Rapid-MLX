@@ -11,9 +11,12 @@ MLLMBatchGenerator. MLLM models only initialise the MLLM scheduler (not the
 LLM engine), so text-only requests must also be routed through it.
 """
 
+import asyncio
 import functools
+import gc
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import Any
@@ -290,6 +293,10 @@ class BatchedEngine(BaseEngine):
         self._mllm_instance = None  # MLXMultimodalLM instance
         self._loaded = False
         self._engine_started = False  # Track if engine loop is running
+        self.last_request_time = time.time()
+        self._request_count_since_last_check = 0
+        self._active_request_count = 0
+        self._idle_lock = asyncio.Lock()
 
     @property
     def model_name(self) -> str:
@@ -351,9 +358,13 @@ class BatchedEngine(BaseEngine):
 
     async def start(self) -> None:
         """Start the engine (load model if not loaded)."""
-        if self._loaded:
-            return
+        async with self._idle_lock:
+            if self._loaded:
+                return
+            await self._do_start()
 
+    async def _do_start(self) -> None:
+        """Load the model and start the scheduler/core."""
         if self._is_mllm:
             await self._start_mllm()
         else:
@@ -361,6 +372,19 @@ class BatchedEngine(BaseEngine):
 
         self._loaded = True
         logger.info(f"BatchedEngine loaded: {self._model_name} (mllm={self._is_mllm})")
+
+    def touch(self) -> None:
+        """Record request activity for idle timeout tracking."""
+        self.last_request_time = time.time()
+        self._request_count_since_last_check += 1
+
+    def _begin_request(self) -> None:
+        """Track in-flight generation so idle unload waits for completion."""
+        self._active_request_count += 1
+
+    def _end_request(self) -> None:
+        self._active_request_count = max(0, self._active_request_count - 1)
+        self.last_request_time = time.time()
 
     async def _start_mllm(self) -> None:
         """Start the MLLM engine with MLLMScheduler (continuous batching)."""
@@ -562,6 +586,11 @@ class BatchedEngine(BaseEngine):
 
     async def stop(self) -> None:
         """Stop the engine and cleanup resources."""
+        async with self._idle_lock:
+            await self._do_stop()
+
+    async def _do_stop(self) -> None:
+        """Stop the engine without acquiring the lifecycle lock."""
         if self._mllm_scheduler:
             await self._mllm_scheduler.stop()
             self._mllm_scheduler = None
@@ -587,6 +616,13 @@ class BatchedEngine(BaseEngine):
         self._mllm_instance = None
         self._loaded = False
         self._engine_started = False
+        gc.collect()
+        try:
+            import mlx.core as mx
+
+            mx.metal.clear_cache()
+        except Exception as e:
+            logger.debug("Failed to clear MLX Metal cache during stop: %s", e)
         logger.info("BatchedEngine stopped")
 
     def _apply_chat_template(
@@ -716,73 +752,78 @@ class BatchedEngine(BaseEngine):
             GenerationOutput with complete text
         """
         if not self._loaded:
+            self.touch()
             await self.start()
 
-        if self._is_mllm and self._mllm_scheduler:
-            # Use MLLM scheduler for all requests when model is multimodal.
-            # MLLM models only initialise the _mllm_scheduler (not _engine),
-            # so text-only requests must also be routed here.
-            output = await self._mllm_scheduler.generate(
-                prompt=prompt,
-                images=images,
-                videos=videos,
+        self._begin_request()
+        try:
+            if self._is_mllm and self._mllm_scheduler:
+                # Use MLLM scheduler for all requests when model is multimodal.
+                # MLLM models only initialise the _mllm_scheduler (not _engine),
+                # so text-only requests must also be routed here.
+                output = await self._mllm_scheduler.generate(
+                    prompt=prompt,
+                    images=images,
+                    videos=videos,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    video_fps=kwargs.pop("video_fps", None),
+                    video_max_frames=kwargs.pop("video_max_frames", None),
+                )
+
+                return GenerationOutput(
+                    text=clean_output_text(output.output_text),
+                    tokens=output.output_token_ids,
+                    prompt_tokens=output.prompt_tokens,
+                    completion_tokens=output.completion_tokens,
+                    finish_reason=output.finish_reason,
+                )
+
+            # Use LLM engine for text-only (non-MLLM models)
+            from ..request import SamplingParams
+
+            # Extended sampling params (#355). The route handler only forwards
+            # keys it has explicit client values for, so any field absent from
+            # kwargs falls back to SamplingParams' own defaults. All five
+            # extended fields are wired into the scheduler — top_k via the
+            # sampler, repetition/presence/frequency_penalty via mlx-lm's
+            # make_logits_processors().
+            _sp_kwargs = {
+                k: kwargs.pop(k)
+                for k in (
+                    "top_k",
+                    "min_p",
+                    "repetition_penalty",
+                    "presence_penalty",
+                    "frequency_penalty",
+                )
+                if k in kwargs
+            }
+            sampling_params = SamplingParams(
                 max_tokens=max_tokens,
                 temperature=temperature,
                 top_p=top_p,
-                stop=stop,
-                video_fps=kwargs.pop("video_fps", None),
-                video_max_frames=kwargs.pop("video_max_frames", None),
+                stop=stop or [],
+                **_sp_kwargs,
             )
 
+            output = await self._engine.generate(
+                prompt=prompt,
+                sampling_params=sampling_params,
+            )
+
+            text = clean_output_text(output.output_text)
+
             return GenerationOutput(
-                text=clean_output_text(output.output_text),
-                tokens=output.output_token_ids,
+                text=text,
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
                 finish_reason=output.finish_reason,
             )
-
-        # Use LLM engine for text-only (non-MLLM models)
-        from ..request import SamplingParams
-
-        # Extended sampling params (#355). The route handler only forwards
-        # keys it has explicit client values for, so any field absent from
-        # kwargs falls back to SamplingParams' own defaults. All five
-        # extended fields are wired into the scheduler — top_k via the
-        # sampler, repetition/presence/frequency_penalty via mlx-lm's
-        # make_logits_processors().
-        _sp_kwargs = {
-            k: kwargs.pop(k)
-            for k in (
-                "top_k",
-                "min_p",
-                "repetition_penalty",
-                "presence_penalty",
-                "frequency_penalty",
-            )
-            if k in kwargs
-        }
-        sampling_params = SamplingParams(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop or [],
-            **_sp_kwargs,
-        )
-
-        output = await self._engine.generate(
-            prompt=prompt,
-            sampling_params=sampling_params,
-        )
-
-        text = clean_output_text(output.output_text)
-
-        return GenerationOutput(
-            text=text,
-            prompt_tokens=output.prompt_tokens,
-            completion_tokens=output.completion_tokens,
-            finish_reason=output.finish_reason,
-        )
+        finally:
+            self._end_request()
 
     async def stream_generate(
         self,
@@ -812,77 +853,82 @@ class BatchedEngine(BaseEngine):
             GenerationOutput with incremental text
         """
         if not self._loaded:
+            self.touch()
             await self.start()
 
-        if self._is_mllm and self._mllm_scheduler:
-            # Use MLLM scheduler for all streaming when model is multimodal
-            request_id = await self._mllm_scheduler.add_request_async(
-                prompt=prompt,
-                images=images,
-                videos=videos,
+        self._begin_request()
+        try:
+            if self._is_mllm and self._mllm_scheduler:
+                # Use MLLM scheduler for all streaming when model is multimodal
+                request_id = await self._mllm_scheduler.add_request_async(
+                    prompt=prompt,
+                    images=images,
+                    videos=videos,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    video_fps=kwargs.pop("video_fps", None),
+                    video_max_frames=kwargs.pop("video_max_frames", None),
+                )
+
+                async for output in self._mllm_scheduler.stream_outputs(request_id):
+                    yield GenerationOutput(
+                        text=clean_output_text(output.output_text),
+                        new_text=output.new_text,
+                        tokens=output.new_token_ids,
+                        prompt_tokens=output.prompt_tokens,
+                        completion_tokens=output.completion_tokens,
+                        finished=output.finished,
+                        finish_reason=output.finish_reason,
+                    )
+                return
+
+            # Use LLM engine for text-only
+            from ..request import SamplingParams
+
+            # Extended sampling params (#355) — see generate() for rationale.
+            _sp_kwargs = {
+                k: kwargs.pop(k)
+                for k in (
+                    "top_k",
+                    "min_p",
+                    "repetition_penalty",
+                    "presence_penalty",
+                    "frequency_penalty",
+                )
+                if k in kwargs
+            }
+            sampling_params = SamplingParams(
                 max_tokens=max_tokens,
                 temperature=temperature,
                 top_p=top_p,
-                stop=stop,
-                video_fps=kwargs.pop("video_fps", None),
-                video_max_frames=kwargs.pop("video_max_frames", None),
+                stop=stop or [],
+                **_sp_kwargs,
             )
 
-            async for output in self._mllm_scheduler.stream_outputs(request_id):
+            prefix_boundary = kwargs.pop("prefix_boundary", 0)
+            request_id = await self._engine.add_request(
+                prompt=prompt,
+                sampling_params=sampling_params,
+                prefix_boundary=prefix_boundary,
+            )
+
+            async for output in self._engine.stream_outputs(request_id):
+                text = clean_output_text(output.output_text)
+
                 yield GenerationOutput(
-                    text=clean_output_text(output.output_text),
+                    text=text,
                     new_text=output.new_text,
                     tokens=output.new_token_ids,
                     prompt_tokens=output.prompt_tokens,
                     completion_tokens=output.completion_tokens,
                     finished=output.finished,
                     finish_reason=output.finish_reason,
+                    logprobs=output.logprobs,
                 )
-            return
-
-        # Use LLM engine for text-only
-        from ..request import SamplingParams
-
-        # Extended sampling params (#355) — see generate() for rationale.
-        _sp_kwargs = {
-            k: kwargs.pop(k)
-            for k in (
-                "top_k",
-                "min_p",
-                "repetition_penalty",
-                "presence_penalty",
-                "frequency_penalty",
-            )
-            if k in kwargs
-        }
-        sampling_params = SamplingParams(
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop or [],
-            **_sp_kwargs,
-        )
-
-        prefix_boundary = kwargs.pop("prefix_boundary", 0)
-        request_id = await self._engine.add_request(
-            prompt=prompt,
-            sampling_params=sampling_params,
-            prefix_boundary=prefix_boundary,
-        )
-
-        async for output in self._engine.stream_outputs(request_id):
-            text = clean_output_text(output.output_text)
-
-            yield GenerationOutput(
-                text=text,
-                new_text=output.new_text,
-                tokens=output.new_token_ids,
-                prompt_tokens=output.prompt_tokens,
-                completion_tokens=output.completion_tokens,
-                finished=output.finished,
-                finish_reason=output.finish_reason,
-                logprobs=output.logprobs,
-            )
+        finally:
+            self._end_request()
 
     async def chat(
         self,
@@ -916,6 +962,7 @@ class BatchedEngine(BaseEngine):
             GenerationOutput with assistant response
         """
         if not self._loaded:
+            self.touch()
             await self.start()
 
         # Extract images/videos from messages (OpenAI multimodal format)
@@ -1177,6 +1224,7 @@ class BatchedEngine(BaseEngine):
             GenerationOutput with incremental text
         """
         if not self._loaded:
+            self.touch()
             await self.start()
 
         # Extract images/videos from messages (OpenAI multimodal format)
@@ -1321,6 +1369,7 @@ class BatchedEngine(BaseEngine):
             )
 
         if not self._loaded:
+            self.touch()
             await self.start()
 
         # Build prompt from messages

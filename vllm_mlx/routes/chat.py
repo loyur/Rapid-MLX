@@ -205,6 +205,8 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     """
     _validate_model_name(request.model)
     engine = get_engine(request.model)
+    if hasattr(engine, "touch"):
+        engine.touch()
 
     # Validate messages is non-empty
     if not request.messages:

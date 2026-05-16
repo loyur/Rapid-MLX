@@ -44,6 +44,8 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     """Create a text completion."""
     _validate_model_name(request.model)
     engine = get_engine(request.model)
+    if hasattr(engine, "touch"):
+        engine.touch()
 
     # Handle single prompt or list of prompts
     prompts = request.prompt if isinstance(request.prompt, list) else [request.prompt]
